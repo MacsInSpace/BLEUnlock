@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Device Owner only to start the Wi-Fi hotspot (Android 16+); no other policies are used. -->
+<device-admin>
+    <uses-policies />
+</device-admin>

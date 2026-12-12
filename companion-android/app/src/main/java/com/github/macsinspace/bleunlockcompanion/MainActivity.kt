@@ -9,9 +9,12 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -54,7 +57,8 @@ class MainActivity : Activity() {
             KeyStorage.clear(this)
             render()
         }
-        setContentView(root)
+        addHotspotSection(root, pad)
+        setContentView(ScrollView(this).apply { addView(root) })
         handleIntent(intent)
     }
 
@@ -77,6 +81,7 @@ class MainActivity : Activity() {
         }
         toggle.text = if (running) "Stop" else "Start"
         toggle.isEnabled = paired
+        renderAccess()
     }
 
     private fun pair(text: String) {
@@ -128,4 +133,84 @@ class MainActivity : Activity() {
         else if (!ok) Toast.makeText(this, "Bluetooth permissions are required", Toast.LENGTH_LONG).show()
         render()
     }
+
+    // MARK: Hotspot for Mac (Phone Hotspot app)
+
+    private lateinit var hsEnabled: Switch
+    private lateinit var accessLine: TextView
+    private lateinit var doGroup: LinearLayout
+    private lateinit var hsOutput: TextView
+
+    private fun addHotspotSection(root: LinearLayout, pad: Int) {
+        fun label(text: String, size: Float = 14f) = TextView(this).apply {
+            this.text = text; textSize = size; setPadding(0, pad / 2, 0, 0); root.addView(this)
+        }
+        label("Hotspot for Mac", 20f).setPadding(0, pad * 2, 0, 0)
+        label("Lets your Mac ask this phone for its hotspot when it has no internet.")
+        hsEnabled = Switch(this).apply {
+            text = "Allow"; isChecked = HotspotConfig.enabled(this@MainActivity)
+            setOnCheckedChangeListener { _, _ -> saveHotspot() }
+            root.addView(this)
+        }
+        accessLine = label("")
+        // Device Owner route: this app sets the hotspot's name and password.
+        doGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; root.addView(this) }
+        doGroup.addView(Button(this).apply { text = "Release Device Owner"; setOnClickListener { confirmRelease() } })
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; root.addView(this) }
+        row.addView(Button(this).apply { text = "Test On"; setOnClickListener { testHotspot(true) } })
+        row.addView(Button(this).apply { text = "Test Off"; setOnClickListener { testHotspot(false) } })
+        hsOutput = TextView(this).apply {
+            typeface = android.graphics.Typeface.MONOSPACE; textSize = 12f; setTextIsSelectable(true)
+            root.addView(this)
+        }
+    }
+
+    private fun saveHotspot() = HotspotConfig.setEnabled(this, hsEnabled.isChecked)
+
+    /** Turns the hotspot on/off directly (not via Bluetooth) and shows the result. */
+    private fun testHotspot(on: Boolean) {
+        hsOutput.text = "Running…"
+        Thread {
+            val r = HotspotController.apply(this, on)
+            runOnUiThread { hsOutput.text = r.output }
+        }.start()
+    }
+
+    private var lastAccessCheck = 0L
+
+    /** Access line, refreshed every 5 s. */
+    private fun renderAccess() {
+        if (!::accessLine.isInitialized) return
+        val now = System.currentTimeMillis()
+        if (now - lastAccessCheck < 5000) return
+        lastAccessCheck = now
+        Thread {
+            val owner = DeviceOwnerTether.supported(this)
+            val text = when {
+                owner -> "Access: Device Owner · hotspot \"${HotspotConfig.ssid(this)}\""
+                HotspotController.hasRoot() -> "Access: root"
+                else -> "Access: popup. The phone asks you to turn the hotspot on.\n" +
+                    "Once, on your Mac: Phone Hotspot → Scan Phone's Hotspot Code…"
+            }
+            runOnUiThread {
+                accessLine.text = text
+                doGroup.visibility = if (owner) android.view.View.VISIBLE else android.view.View.GONE
+            }
+        }.start()
+    }
+
+    private fun confirmRelease() {
+        AlertDialog.Builder(this)
+            .setTitle("Release Device Owner?")
+            .setMessage("The app stops managing this phone. The hotspot then needs a tap on the phone (or root).")
+            .setPositiveButton("Release") { _, _ ->
+                runCatching { DeviceOwnerTether.release(this) }
+                    .onSuccess { toast("Released") }.onFailure { toast("Failed: ${it.message}") }
+                lastAccessCheck = 0
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
 }

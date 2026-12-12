@@ -33,7 +33,9 @@ import android.os.IBinder
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.util.Log
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import com.github.macsinspace.bleunlockcompanion.core.R
 
 /**
@@ -70,6 +72,16 @@ class CompanionService : Service() {
     private var advCallback: AdvertisingSetCallback? = null
     private var gattServer: BluetoothGattServer? = null
     private val pendingResponses = ConcurrentHashMap<String, ByteArray>()
+
+    // Hotspot exchange state, per central (see Protocol: HOTSPOT_UUID).
+    private val hotspotNonces = ConcurrentHashMap<String, ByteArray>()
+    private val hotspotResults = ConcurrentHashMap<String, ByteArray>()
+    private val hotspotLastValue = ConcurrentHashMap<String, ByteArray>() // for long reads (offset > 0)
+    private val hotspotRunning = ConcurrentHashMap.newKeySet<String>()
+    private val hotspotWaitingReads = ConcurrentHashMap<String, Int>()
+    private val hotspotExecutor = Executors.newSingleThreadExecutor()
+    private val hotspotLock = Any()
+    private val random = SecureRandom()
     private var currentWindow = -1L
     private val isWatch by lazy { packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH) }
     /** null = unknown / no sensor (treated as on-body). */
@@ -132,6 +144,7 @@ class CompanionService : Service() {
         sensorManager?.unregisterListener(offBodyListener)
         cancelAlarm()
         stopBle("Stopped")
+        hotspotExecutor.shutdownNow()
         instance = null
         super.onDestroy()
     }
@@ -210,6 +223,7 @@ class CompanionService : Service() {
         gattServer?.close()
         gattServer = null
         pendingResponses.clear()
+        clearHotspotState()
         setStatus(reason)
     }
 
@@ -262,6 +276,13 @@ class CompanionService : Service() {
                 BluetoothGattCharacteristic.PERMISSION_WRITE or BluetoothGattCharacteristic.PERMISSION_READ
             )
         )
+        svc.addCharacteristic(
+            BluetoothGattCharacteristic(
+                Protocol.HOTSPOT_UUID,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_READ,
+                BluetoothGattCharacteristic.PERMISSION_WRITE or BluetoothGattCharacteristic.PERMISSION_READ
+            )
+        )
         server.addService(svc)
         gattServer = server
     }
@@ -269,7 +290,13 @@ class CompanionService : Service() {
     private val gattCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             Log.i(TAG, "central ${device.address} state=$newState")
-            if (newState == BluetoothGatt.STATE_DISCONNECTED) pendingResponses.remove(device.address)
+            if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                pendingResponses.remove(device.address)
+                clearHotspotState(device.address)
+            } else if (newState == BluetoothGatt.STATE_CONNECTED && device.address !in hotspotRunning) {
+                // A reply the Mac never read (it gave up) must not be taken for the next nonce.
+                hotspotResults.remove(device.address); hotspotLastValue.remove(device.address)
+            }
         }
 
         override fun onCharacteristicWriteRequest(
@@ -277,6 +304,10 @@ class CompanionService : Service() {
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
         ) {
             val server = gattServer ?: return
+            if (ch.uuid == Protocol.HOTSPOT_UUID) {
+                hotspotWrite(server, device, requestId, preparedWrite, responseNeeded, offset, value)
+                return
+            }
             if (ch.uuid != Protocol.CHALLENGE_UUID || preparedWrite || offset != 0 || value?.size != Protocol.NONCE_LEN) {
                 if (responseNeeded) server.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
                 return
@@ -295,6 +326,10 @@ class CompanionService : Service() {
             device: BluetoothDevice, requestId: Int, offset: Int, ch: BluetoothGattCharacteristic
         ) {
             val server = gattServer ?: return
+            if (ch.uuid == Protocol.HOTSPOT_UUID) {
+                hotspotRead(server, device, requestId, offset)
+                return
+            }
             val resp = pendingResponses[device.address]
             if (ch.uuid != Protocol.CHALLENGE_UUID || resp == null || offset > resp.size) {
                 server.sendResponse(device, requestId, BluetoothGatt.GATT_READ_NOT_PERMITTED, 0, null)
@@ -302,6 +337,86 @@ class CompanionService : Service() {
             }
             server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, resp.copyOfRange(offset, resp.size))
             if (offset == 0) pendingResponses.remove(device.address) // single use
+        }
+    }
+
+    // MARK: Hotspot (Phone Hotspot Mac app)
+
+    private fun clearHotspotState(address: String? = null) {
+        for (m in listOf(hotspotNonces, hotspotResults, hotspotWaitingReads, hotspotLastValue)) {
+            if (address == null) m.clear() else m.remove(address)
+        }
+        if (address == null) hotspotRunning.clear() else hotspotRunning.remove(address)
+    }
+
+    /** First read: a fresh nonce. After a write: the status, once the command has finished. */
+    private fun hotspotRead(server: BluetoothGattServer, device: BluetoothDevice, requestId: Int, offset: Int) {
+        val addr = device.address
+        if (offset != 0) {
+            // Long read: the rest of the last (status + credentials) value.
+            val v = hotspotLastValue[addr]
+            if (v == null || offset > v.size) server.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+            else server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, v.copyOfRange(offset, v.size))
+            return
+        }
+        // Locked with the command's completion, so a read can't fall between "finished" and
+        // "answer stored" and be handed a fresh nonce instead of the status.
+        synchronized(hotspotLock) {
+            hotspotResults.remove(addr)?.let { value ->
+                hotspotLastValue[addr] = value
+                server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, value)
+                return
+            }
+            if (addr in hotspotRunning) {
+                hotspotWaitingReads[addr] = requestId // answered when the command finishes
+                return
+            }
+        }
+        val nonce = ByteArray(Protocol.NONCE_LEN).also { random.nextBytes(it) }
+        hotspotNonces[addr] = nonce
+        server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, nonce)
+    }
+
+    private fun hotspotWrite(
+        server: BluetoothGattServer, device: BluetoothDevice, requestId: Int,
+        preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
+    ) {
+        val addr = device.address
+        val nonce = hotspotNonces.remove(addr) // single use
+        val key = KeyStorage.key()
+        val valid = !preparedWrite && offset == 0 && value != null && nonce != null && key != null &&
+            Protocol.verifyHotspotRequest(key, value, nonce)
+        if (responseNeeded) server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+        if (!valid || value == null) {
+            Log.w(TAG, "hotspot request from $addr rejected (bad or missing signature)")
+            hotspotResults[addr] = byteArrayOf(Protocol.HOTSPOT_BAD_AUTH)
+            return
+        }
+        val on = value[0] == 1.toByte()
+        hotspotRunning.add(addr)
+        setStatus(if (on) "Mac asked for the hotspot…" else "Mac asked to stop the hotspot…")
+        hotspotExecutor.execute {
+            val result = HotspotHook.handler?.invoke(this, on)
+                ?: HotspotHook.Result(Protocol.HOTSPOT_NO_PERMISSION, "hotspot not supported on this device")
+            Log.i(TAG, "hotspot ${if (on) "on" else "off"}: status=${result.status} ${result.output.take(200)}")
+            val wifi = if (on && (result.status == Protocol.HOTSPOT_OK || result.status == Protocol.HOTSPOT_ASK_USER)) result.wifi else null
+            val value = runCatching { Protocol.hotspotStatusValue(key, nonce, result.status, wifi) }
+                .getOrElse { Log.w(TAG, "could not encrypt hotspot details", it); byteArrayOf(result.status) }
+            synchronized(hotspotLock) {
+                hotspotRunning.remove(addr)
+                val waiting = hotspotWaitingReads.remove(addr)
+                if (waiting != null) {
+                    hotspotLastValue[addr] = value
+                    gattServer?.sendResponse(device, waiting, BluetoothGatt.GATT_SUCCESS, 0, value)
+                } else {
+                    hotspotResults[addr] = value
+                }
+            }
+            setStatus(when (result.status) {
+                Protocol.HOTSPOT_OK -> if (on) "Hotspot on for Mac" else "Hotspot off"
+                Protocol.HOTSPOT_ASK_USER -> "Mac asked for the hotspot: tap the notification"
+                else -> "Hotspot request failed (${result.status})"
+            })
         }
     }
 }

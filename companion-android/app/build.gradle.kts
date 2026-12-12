@@ -1,6 +1,17 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
 }
+
+// Sideload signing: set companion.keystore=/path/to.keystore in local.properties so every
+// build (any machine or user account) signs with the same key and installs as an update.
+// Without it, release builds use this machine's debug key.
+val localProps = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+val companionKeystore: File? = localProps.getProperty("companion.keystore")?.let { file(it) }?.takeIf { it.exists() }
+
 
 android {
     namespace = "com.github.macsinspace.bleunlockcompanion"
@@ -10,15 +21,24 @@ android {
         applicationId = "com.github.macsinspace.bleunlockcompanion"
         minSdk = 31
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 20
+        versionName = "0.9.0"
+    }
+
+    signingConfigs {
+        if (companionKeystore != null) create("companion") {
+            storeFile = companionKeystore
+            storePassword = localProps.getProperty("companion.storePassword", "android")
+            keyAlias = localProps.getProperty("companion.keyAlias", "androiddebugkey")
+            keyPassword = localProps.getProperty("companion.keyPassword", "android")
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("companion") ?: signingConfigs.getByName("debug")
         }
     }
     compileOptions {
@@ -30,4 +50,5 @@ android {
 dependencies {
     implementation(project(":core"))
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    // Own adb client for the hotspot: pairing + TLS (Wireless debugging) and plain TCP.
 }
