@@ -21,8 +21,9 @@ android {
         applicationId = "com.github.macsinspace.bleunlockcompanion"
         minSdk = 31
         targetSdk = 37
-        versionCode = 20
-        versionName = "0.9.0"
+        ndk { abiFilters += listOf("arm64-v8a") } // Conscrypt native code (local adb): phones only
+        versionCode = 21
+        versionName = "0.10.0"
     }
 
     signingConfigs {
@@ -50,5 +51,10 @@ android {
 dependencies {
     implementation(project(":core"))
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    // Own adb client for the optional "keep adb open on 5555" feature: pairing + TLS + plain TCP.
+    // libadb-android is dual GPL-3.0+/Apache-2.0; used under Apache-2.0.
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
     // Own adb client for the hotspot: pairing + TLS (Wireless debugging) and plain TCP.
 }

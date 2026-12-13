@@ -72,16 +72,24 @@ Routes, tried in order (`HotspotController.apply`):
      - `AccountTypesProvider` uses QUERY_ALL_PACKAGES plus getPackageInfo(GET_SERVICES), because
        queryIntentServices hides other apps' non-exported authenticators (13 of 28 on the phone).
      - Still needed: no other users (Private space counts).
-     - Dead ends:
+     - Dead ends (all tried; none avoids the sign-out on this Android 17 Pixel):
        - test-only APK: Google accounts report `DEVICE_OR_PROFILE_OWNER_DISALLOWED`;
        - disabling just the authenticator component: refused for shell;
-       - setting it straight after boot, before the check finishes: falsely reports accounts.
+       - setting it straight after boot, before the check finishes: falsely reports accounts;
+       - no-sign-out disable-account-apps script: Android 17 still sees the accounts;
+       - carrier privileges via `cmd phone cc set-value -p carrier_certificate_string_array`:
+         `cc: Permission denied` on this production build (shell lacks the permission), 2026-12-13.
+       - device *admin* (the Settings toggle) is NOT device *owner*: it can't start the hotspot.
      - Accounts can also be added after Device Owner is set (verified).
      - Undo with "Release Device Owner" in the app.
-   - The phone was set up this way on 2026-12-12.
-2. Root via TetherMain (below). 3. (the local-adb route was **removed in 0.8.0**: it needs
-   Wireless debugging, which only starts on Wi-Fi, so it was unreliable. The notes on
-   LocalAdb/AdbPairing/AdbDiscovery below are history; that code and its libraries are gone.)
+   - The phone was set up as Device Owner on 2026-12-13 via a full manual account sign-out
+     (the proven route on Android 17; the no-sign-out script is kept for Android 16 only).
+     After `dpm set-device-owner` the user signs all accounts back in; they work normally.
+     **This is the daily route**: hands-free, ~10 s, generated name/password sent to the Mac.
+2. Root via TetherMain (below). The local-adb *hotspot* route was removed in 0.8.0 (it needs
+   Wireless debugging, which only starts on Wi-Fi, so it was unreliable as a hotspot route).
+   The LocalAdb/AdbPairing/AdbDiscovery code came **back in 0.10.0** but only as a standalone
+   "Keep adb open on port 5555" convenience (see below), never on the hotspot path.
 4. **Popup (default when nothing else works, since 0.7.0)**: `HotspotAsk` posts a heads-up
    notification "Your Mac needs internet"; tapping opens Android's hotspot screen
    (`com.android.settings.WIFI_TETHER_SETTINGS`, falls back to TETHER_SETTINGS). Status
@@ -111,10 +119,15 @@ Android only lets TETHER_PRIVILEGED callers start tethering. The shell user (uid
   - `ensureTcpPort`: sets `adb_wifi_enabled=1`, finds the TLS port via mDNS, connects via
     127.0.0.1 and sends `tcpip:5555`.
   - `shell`: runs commands over 127.0.0.1:5555.
-- `App.kt` (Application):
-  - sets `HotspotHook.handler`;
-  - on every Wi-Fi `onAvailable`, opens port 5555 if it's closed (i.e. once after each
-    reboot), unless the phone is rooted.
+## Keep adb open on port 5555 (standalone, since 0.10.0 — NOT the hotspot)
+A user convenience, unrelated to the hotspot: reopen adb on 5555 after a reboot so the user can
+`adb connect <phone>:5555` from home. Off by default (`AdbConfig.keepOpen`, prefs "adb").
+- `App.kt`: sets `HotspotHook.handler`; on Wi-Fi `onAvailable`, if `AdbConfig.keepOpen` and the
+  port is closed and the app is paired, runs `LocalAdb.ensureTcpPort()`.
+- MainActivity has its own "Keep adb open on port 5555" section (toggle, Pair with Wireless
+  debugging, Open port now, status). Needs INTERNET, ACCESS_WIFI_STATE,
+  CHANGE_WIFI_MULTICAST_STATE, ACCESS_LOCAL_NETWORK, WRITE_SECURE_SETTINGS; brings back libadb +
+  Conscrypt + BouncyCastle (APK back to ~10 MB, arm64-only) and `AdbPairingReceiver`.
 - `AdbPairing.kt`: pairing code is typed into a notification reply (RemoteInput), because
   Settings' pairing dialog closes if you switch apps.
 - `AdbDiscovery.kt`: own NSD discovery, accepts only this phone's addresses. libadb's

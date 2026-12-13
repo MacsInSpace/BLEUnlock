@@ -58,6 +58,7 @@ class MainActivity : Activity() {
             render()
         }
         addHotspotSection(root, pad)
+        addAdbSection(root, pad)
         setContentView(ScrollView(this).apply { addView(root) })
         handleIntent(intent)
     }
@@ -140,6 +141,9 @@ class MainActivity : Activity() {
     private lateinit var accessLine: TextView
     private lateinit var doGroup: LinearLayout
     private lateinit var hsOutput: TextView
+    private lateinit var adbSwitch: Switch
+    private lateinit var adbStatus: TextView
+    private lateinit var adbOutput: TextView
 
     private fun addHotspotSection(root: LinearLayout, pad: Int) {
         fun label(text: String, size: Float = 14f) = TextView(this).apply {
@@ -167,6 +171,55 @@ class MainActivity : Activity() {
 
     private fun saveHotspot() = HotspotConfig.setEnabled(this, hsEnabled.isChecked)
 
+    // MARK: Keep adb open on port 5555 (the user's own home-network convenience; not the hotspot)
+
+    private fun addAdbSection(root: LinearLayout, pad: Int) {
+        fun label(text: String, size: Float = 14f) = TextView(this).apply {
+            this.text = text; textSize = size; setPadding(0, pad / 2, 0, 0); root.addView(this)
+        }
+        label("Keep adb open on port 5555", 20f).setPadding(0, pad * 2, 0, 0)
+        label("For your own use: after a reboot, reopen adb on port 5555 when the phone joins Wi-Fi, " +
+              "so you can `adb connect <phone>:5555` from your computer. Pair once with Wireless debugging.")
+        adbSwitch = Switch(this).apply {
+            text = "Keep open"; isChecked = AdbConfig.keepOpen(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> AdbConfig.setKeepOpen(this@MainActivity, on); lastAccessCheck = 0 }
+            root.addView(this)
+        }
+        adbStatus = label("")
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; root.addView(this) }
+        row.addView(Button(this).apply { text = "Pair with Wireless debugging"; setOnClickListener { startPairing() } })
+        row.addView(Button(this).apply { text = "Open port now"; setOnClickListener { openPortNow() } })
+        adbOutput = TextView(this).apply {
+            typeface = android.graphics.Typeface.MONOSPACE; textSize = 12f; setTextIsSelectable(true)
+            root.addView(this)
+        }
+    }
+
+    private fun startPairing() {
+        val needed = listOf(Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.ACCESS_LOCAL_NETWORK)
+            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), 2)
+            toast("Allow these, then tap Pair again")
+            return
+        }
+        AdbPairing.start(this)
+        try {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+            toast("Wireless debugging → Pair device with pairing code, then enter the code in the notification")
+        } catch (_: Exception) {
+            toast("Turn on Developer options first")
+        }
+    }
+
+    private fun openPortNow() {
+        adbOutput.text = "Opening port 5555… (needs Wi-Fi)"
+        Thread {
+            val r = LocalAdb.get(this).ensureTcpPort()
+            runOnUiThread { adbOutput.text = r }
+        }.start()
+    }
+
     /** Turns the hotspot on/off directly (not via Bluetooth) and shows the result. */
     private fun testHotspot(on: Boolean) {
         hsOutput.text = "Running…"
@@ -192,9 +245,16 @@ class MainActivity : Activity() {
                 else -> "Access: popup. The phone asks you to turn the hotspot on.\n" +
                     "Once, on your Mac: Phone Hotspot → Scan Phone's Hotspot Code…"
             }
+            val adbText = when {
+                LocalAdb.isPortOpen() -> "adb: port 5555 open — adb connect <phone-ip>:5555"
+                LocalAdb.get(this).canWriteSecureSettings -> "adb: paired; port 5555 opens on next Wi-Fi join"
+                else -> "adb: not paired. Tap Pair with Wireless debugging (needs Wi-Fi and Developer options)"
+            }
+            val pairing = AdbPairing.lastResult.takeIf { it.isNotBlank() }?.lines()?.firstOrNull { it.isNotBlank() }
             runOnUiThread {
                 accessLine.text = text
                 doGroup.visibility = if (owner) android.view.View.VISIBLE else android.view.View.GONE
+                if (::adbStatus.isInitialized) adbStatus.text = if (pairing != null) "$adbText\n$pairing" else adbText
             }
         }.start()
     }

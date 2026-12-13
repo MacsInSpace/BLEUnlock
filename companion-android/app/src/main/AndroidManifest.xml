@@ -2,10 +2,19 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Local adb (this phone's own adbd) for the optional "keep adb open on 5555" feature. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- AccountTypesProvider: see every app's account providers, including non-exported ones. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Android 17+: find this phone's own Wireless debugging service via mDNS without a picker. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- Granted to itself over adb after pairing, to switch Wireless debugging on. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
 
     <application
         android:name=".App"
@@ -35,6 +44,13 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".AdbPairingReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.github.macsinspace.bleunlockcompanion.ADB_PAIR_CODE" />
+            </intent-filter>
+        </receiver>
         <provider
             android:name=".AccountTypesProvider"
             android:authorities="com.github.macsinspace.bleunlockcompanion.accounttypes"
